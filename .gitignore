@@ -1,0 +1,22 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Go
+/bin/
+*.test
+
+# Editor / sistema
+.vscode/
+.idea/
+.DS_Store
+
+# Artefactos de experimentos locales
+*.log
+tmp/
+*.pcap
+*.pcapng
+# Excepción: capturas pequeñas que sirven como evidencia
+!docs/evidence/*.pcapng
