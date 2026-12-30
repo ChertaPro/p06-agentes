@@ -1,6 +1,6 @@
 # P06 - Definición del problema (semana 1)
 
-> **Estado: v3.** Dominio elegido: pedidos de una tienda. Quedan pendientes dos preguntas abiertas (sección 9) y dos puntos marcados "por confirmar". Este documento no menciona tecnología concreta (ni Ray, ni gRPC, ni Go) a propósito: tiene que seguir siendo válido cuando cambie el runtime en la semana 3.
+> **Estado: v4** (alineado con el contrato 1.0). Dominio elegido: pedidos de una tienda. Quedan pendientes dos preguntas abiertas (sección 9) y un matiz marcado "por confirmar". Este documento no menciona tecnología concreta (ni Ray, ni gRPC, ni Go) a propósito: tiene que seguir siendo válido cuando cambie el runtime en la semana 3.
 
 ## 1. Contexto y alcance
 
@@ -36,6 +36,12 @@ El curso no trae agentes deterministas hechos: los define el proyecto. El domini
   - **F2 (pago rechazado):** `pagos.cobrar` da RECHAZO(`FONDOS_INSUFICIENTES`) → `inventario.liberar`.
   - **F3 (respuesta perdida):** `pagos.cobrar` da DESCONOCIDO → se reintenta con la misma `request_id` → llega el resultado original y hay un solo cobro.
   - **F4 (reserva caducada):** el flujo tarda más que el TTL → `inventario.confirmar` da RECHAZO(`RESERVA_EXPIRADA`) → `pagos.reembolsar`.
+  - **F5 (guía rechazada):** `envios.crear-guia` da RECHAZO después de cobrar y confirmar → `pagos.reembolsar` e `inventario.liberar`.
+  - **F6 (plazo agotado antes de pedir la guía):** → `pagos.reembolsar` e `inventario.liberar`.
+  - **Guía sin respuesta:** se reintenta `envios.crear-guia` hasta saber el resultado, porque una guía no se puede anular. La orden sigue pendiente.
+  - **Notificación fallida:** la orden sigue confirmada y el aviso se reintenta aparte.
+- **Compensaciones:** `liberar` también libera reservas confirmadas. `liberar` y `reembolsar` tienen éxito aunque no haya nada que deshacer y marcan la orden como anulada; un `reservar` o `cobrar` atrasado da RECHAZO(`ORDEN_ANULADA`).
+- **Operaciones del cliente:** `crear_orden(orden_id, sku, cant, destino)` y `consultar_orden(orden_id)`. El cliente elige el `orden_id`.
 - **Identificadores de los pasos:** la `request_id` de cada paso es `<orden_id>:<paso>` (por ejemplo `ord-17:cobrar`), estable entre reintentos. El flujo nombra **capacidades**, nunca agentes ni direcciones.
 - **Sustitución:** los dos agentes de catálogo permiten probar el reemplazo sin estado; `inventario` y `pagos` permiten probarlo con estado durable.
 
@@ -58,10 +64,10 @@ Capacidades del dominio:
 | Capacidad | Pura | Idempotente | Determinista | Rechazos de dominio |
 |---|---|---|---|---|
 | `catalogo.precio` | Sí | Sí | Sí | `ENTRADA_INVALIDA` (sku desconocido) |
-| `inventario.reservar` | No | No | Sí | `SIN_STOCK`, `ENTRADA_INVALIDA` |
+| `inventario.reservar` | No | No | Sí | `SIN_STOCK`, `ENTRADA_INVALIDA`, `ORDEN_ANULADA` |
 | `inventario.confirmar` | No | Sí por `orden_id` | Sí | `RESERVA_EXPIRADA` |
 | `inventario.liberar` | No | Sí por `orden_id` | Sí | Ninguno |
-| `pagos.cobrar` | No | No | Sí | `FONDOS_INSUFICIENTES`, `ENTRADA_INVALIDA` |
+| `pagos.cobrar` | No | No | Sí | `FONDOS_INSUFICIENTES`, `ENTRADA_INVALIDA`, `ORDEN_ANULADA` |
 | `pagos.reembolsar` | No | Sí por `orden_id` | Sí | Ninguno |
 | `envios.crear-guia` | No | Sí por `orden_id` | Sí | `ENTRADA_INVALIDA` |
 | `notificaciones.enviar` | No | No | Sí | `ENTRADA_INVALIDA` |
@@ -94,17 +100,19 @@ El requisito es que la asignación sea **distribuida** (única aun con varias r�
 | Desenlace | Quién lo produce | Qué garantiza | Ejemplo |
 |---|---|---|---|
 | **RESULTADO** | El agente ejecutor | La capacidad se ejecutó y esta es su salida | `catalogo.precio("sku-1")` → `1250` |
-| **RECHAZO(razón)** | El receptor o la plataforma | **No se ejecutó nada ni cambió ningún estado** | De plataforma: `CAPACIDAD_DESCONOCIDA`, `VERSION_NO_SOPORTADA`, `SIN_INSTANCIA`, `ENTRADA_INVALIDA`, `SOBRECARGADO`, `PLAZO_VENCIDO` (más adelante `NO_AUTORIZADO`). De dominio: `SIN_STOCK`, `FONDOS_INSUFICIENTES`, `RESERVA_EXPIRADA` |
+| **RECHAZO(razón)** | El receptor o la plataforma | **Este intento no ejecutó ni cambió nada** | De plataforma: `CAPACIDAD_DESCONOCIDA`, `VERSION_NO_SOPORTADA`, `SIN_INSTANCIA`, `ENTRADA_INVALIDA`, `SOBRECARGADO`, `PLAZO_VENCIDO` (más adelante `NO_AUTORIZADO`). De dominio: `SIN_STOCK`, `FONDOS_INSUFICIENTES`, `RESERVA_EXPIRADA` |
 | **DESCONOCIDO** | Lo concluye el cliente; nadie lo envía | Ninguna: no llegó respuesta a tiempo | `pagos.cobrar` sin respuesta (F3), como D y F del lab |
 
-- **Invariante:** un rechazo solo se emite antes de aplicar cualquier cambio. Un rechazo siempre significa "no se hizo".
+- **Invariante:** un rechazo solo se emite antes de aplicar cualquier cambio. Un rechazo significa "este intento no hizo nada". Si un intento anterior quedó DESCONOCIDO, un rechazo de plataforma posterior no resuelve la tarea: sigue desconocida.
 - **Duplicados:** una solicitud con una `request_id` ya vista devuelve la respuesta original marcada como duplicado. No es un cuarto desenlace ni un rechazo.
+- **Rechazos transitorios** (`SOBRECARGADO`, `SIN_INSTANCIA`): no se guardan en la tabla de duplicados, para que un reintento pueda ejecutarse.
+- **Misma `request_id` con datos distintos:** RECHAZO(`REQUEST_ID_REUTILIZADO`).
 - **DESCONOCIDO no se convierte en rechazo.** Se resuelve reintentando con la misma `request_id` o consultando su estado.
 - **Fallo a mitad de la ejecución:** si un agente falla mientras ejecuta y no puede responder, el cliente lo ve como DESCONOCIDO, nunca como rechazo.
 - **Reintento tras DESCONOCIDO:**
   - contra el mismo agente lógico, aunque ahora lo sirva otra instancia: seguro, porque la tabla de duplicados es durable y sobrevive al reemplazo (sección 9);
   - contra otro agente lógico que ofrezca la misma capacidad: solo es seguro si la capacidad es idempotente, porque esa tabla pertenece al agente original.
-  - **Consecuencia (por confirmar):** tras un DESCONOCIDO el reintento va al mismo agente lógico, y solo se cambia de agente tras un RECHAZO o con capacidades idempotentes.
+  - **Consecuencia:** tras un DESCONOCIDO el reintento va al mismo agente lógico, y solo se cambia de agente con capacidades idempotentes, o tras un RECHAZO sin ningún intento desconocido antes.
 
 ## 6. Ciclo de vida de una tarea
 
@@ -115,22 +123,24 @@ stateDiagram-v2
     [*] --> CREADA
     CREADA --> ENVIADA: elegir agente y enviar (intento n)
     ENVIADA --> COMPLETADA: RESULTADO
-    ENVIADA --> RECHAZADA: RECHAZO
-    ENVIADA --> DESCONOCIDA: sin respuesta a tiempo
+    ENVIADA --> RECHAZADA: RECHAZO definitivo
+    ENVIADA --> CREADA: rechazo transitorio sin dudas previas
+    ENVIADA --> DESCONOCIDA: sin respuesta o duda sin resolver
     DESCONOCIDA --> ENVIADA: reintento con la misma request_id
     DESCONOCIDA --> EXPIRADA: plazo global agotado
-    RECHAZADA --> ENVIADA: solo si la razón es transitoria
+    CREADA --> EXPIRADA: plazo global agotado
     COMPLETADA --> [*]
     RECHAZADA --> [*]
     EXPIRADA --> [*]
 ```
 
-- **Estados finales:** `COMPLETADA`, `RECHAZADA`, `EXPIRADA`.
+- **Estados finales:** `COMPLETADA`, `RECHAZADA` (solo por un rechazo definitivo) y `EXPIRADA`. `EXPIRADA` significa que se dejó de insistir, no que no se hizo.
+- **Estados de una orden:** `pendiente`, `confirmada` y `rechazada`. Pasa a `rechazada` solo cuando sus compensaciones terminaron.
 - **Quién es dueño de qué (el estado debe tener dueño explícito):**
   - El **delegante** (`ordenes`) es dueño del registro de la tarea (su estado visible) y de la política de reintentos.
   - El **ejecutor** es dueño del resultado y de la tabla de duplicados por `request_id`.
   - El delegante nunca marca `COMPLETADA` sin un RESULTADO explícito.
-- **Razones transitorias** (permiten reintentar tras un rechazo): `SOBRECARGADO`, `SIN_INSTANCIA`. `SIN_STOCK`, `FONDOS_INSUFICIENTES` y `RESERVA_EXPIRADA` son definitivas para esa tarea y activan la compensación del flujo (F2 y F4).
+- **Rechazos:** `SOBRECARGADO` y `SIN_INSTANCIA` son transitorios y la tarea no termina por ellos. Los de dominio, como `SIN_STOCK`, `FONDOS_INSUFICIENTES` o `RESERVA_EXPIRADA`, son definitivos y activan las compensaciones que correspondan.
 - No existe cancelación de tareas.
 
 ## 7. Modelo de fallos y de tiempo
@@ -142,15 +152,16 @@ stateDiagram-v2
   - particiones de red (semanas 9 a 11).
 - **No asumidos:** comportamiento bizantino hasta la semana 12 (autenticación, autorización y repetición de mensajes autenticados).
 - **Tiempo:** parcialmente síncrono. Un timeout es una **sospecha local**, no un hecho sobre el otro nodo. Los relojes locales no son comparables entre nodos: el TTL de una reserva lo mide el agente `inventario` con su propio reloj.
-- **Durabilidad:** sobreviven a un reinicio la identidad asignada, el registro (replicado) y la tabla de resultados por `request_id`, que es durable. En el dominio, son durables el stock y las reservas, los cobros, las guías y el registro de notificaciones. No sobrevive, y se recalcula, la dirección de cada instancia (se renueva con leases).
+- **Durabilidad:** sobreviven a un reinicio la identidad asignada, el registro (replicado) y la tabla de resultados por `request_id`, que es durable, y la tabla de tareas de `ordenes`. En el dominio, son durables el stock y las reservas, los cobros, las guías y el registro de notificaciones. No sobrevive, y se recalcula, la dirección de cada instancia (se renueva con leases).
 
 | Propiedad | Enunciado |
 |---|---|
-| S1 (seguridad) | Un rechazo implica que no se ejecutó nada |
+| S1 (seguridad) | Un rechazo implica que ese intento no ejecutó nada |
 | S2 (seguridad) | Un `agent_id` no se asigna a dos agentes lógicos distintos |
 | S3 (seguridad) | El efecto de una `request_id` se aplica como máximo una vez |
 | S4 (seguridad) | Una orden no se cobra más de una vez (S3 aplicada a `pagos.cobrar`) |
 | S5 (seguridad) | Una reserva confirmada no caduca |
+| S6 (seguridad) | Una orden rechazada no deja cobro ni reserva activos |
 | L1 (vivacidad) | Si hay un agente vivo con la capacidad y la comunicación se estabiliza, una solicitud con plazo suficiente termina en resultado o rechazo |
 | L2 (vivacidad) | Tras caer una instancia, el registro deja de ofrecerla en un tiempo acotado y una sustituta se vuelve descubrible |
 | L3 (vivacidad) | El registro sigue atendiendo mientras haya una mayoría de réplicas vivas (semana 7) |
@@ -169,7 +180,7 @@ El registro puede devolver entradas obsoletas durante un tiempo acotado (el TTL 
 | 3 | Búsqueda por capacidad | Se obtienen solo agentes que ofrecen esa capacidad en una versión compatible | Consultar con y sin coincidencias, y con versiones incompatibles |
 | 4 | Resultados o rechazos explícitos | Cada solicitud termina en RESULTADO o RECHAZO(razón), o se reporta DESCONOCIDO | Un test por cada razón de rechazo (`SIN_STOCK`, `FONDOS_INSUFICIENTES`, `RESERVA_EXPIRADA`, etc.) |
 | 5 | Reemplazo sin romper flujos | Matar una instancia y poner otra no cambia el flujo lógico | Ejecutar F1 antes y después de reemplazar `catalogo-1`, y de reemplazar `pagos` con su estado durable |
-| 6 | Ciclo de vida de tareas | Cada tarea recorre solo transiciones válidas | F3: reintento con la misma `request_id` y un solo cobro; F2 y F4: compensaciones |
+| 6 | Ciclo de vida de tareas | Cada tarea recorre solo transiciones válidas | F3: reintento con la misma `request_id` y un solo cobro; F2, F4, F5 y F6: compensaciones, y un `cobrar` atrasado tras `reembolsar` |
 | 7 | Tolerancia a fallos del registro | Con una réplica caída, el descubrimiento sigue funcionando | Matar una réplica durante F1 |
 | 8 | Pruebas con agentes deterministas | Los resultados son reproducibles | Ejecutar la suite con los agentes del dominio |
 
@@ -229,7 +240,7 @@ Las líneas punteadas son lo que nadie fuera del registro debe conocer: qué ins
 | Participantes | `ordenes` (delegante), agentes ejecutores (`catalogo`, `inventario`, `pagos`, `envios`, `notificaciones`), réplicas del registro; en las extensiones, la interfaz de usuario |
 | Estado local | Registro (agentes, capacidades, leases), tabla de tareas de `ordenes`, tabla de resultados por `request_id` y estado de dominio de cada ejecutor |
 | Mensajes | Registro, renovación de lease, búsqueda, solicitud, respuesta, replicación entre réplicas |
-| Safety | S1 a S5 |
+| Safety | S1 a S6 |
 | Liveness | L1 a L4 |
 | Modelo de fallos | Crash-recovery, mensajes perdidos, retrasados o duplicados, particiones; sin bizantinos todavía |
 | Modelo de tiempo | Parcialmente síncrono; timeouts como sospecha; TTL de reservas medido por el agente |
