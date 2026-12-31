@@ -1,4 +1,4 @@
-# P06 — Contrato de comportamiento (versión 1.0)
+# P06 — Contrato de comportamiento (versión 1.1)
 
 Es la promesa del sistema: qué puede pedir un cliente o un agente, qué puede recibir y qué se garantiza. No menciona tecnología, así que debe seguir siendo válido cuando cambie la implementación. Parte de `p06-problema.md` (v3).
 
@@ -20,7 +20,7 @@ Es la promesa del sistema: qué puede pedir un cliente o un agente, qué puede r
 
 - Un agente lógico tiene como máximo una instancia activa.
 - Varios agentes pueden ofrecer lo mismo (`catalogo-1`, `catalogo-2`).
-- Solo el registro conoce las direcciones.
+- El código de los agentes no maneja direcciones: la plataforma las resuelve consultando el registro antes de enviar. Una solicitud que llegue a una instancia anterior se rechaza.
 
 ## 2. Operaciones
 
@@ -206,3 +206,7 @@ La defensa exige seguir funcionando con **dos fallos a la vez**. Eso pide:
 - 5 réplicas del registro, porque con 3 no queda mayoría;
 - el estado de cada agente y las tareas de `ordenes` replicados;
 - que el estado rechace escrituras de una `incarnation` anterior.
+
+## Cambios
+
+- **1.1:** «solo el registro conoce las direcciones» pasa a «los agentes no manejan direcciones; las resuelve la plataforma». Motivo: la solicitud va directa al agente y no pasa por el registro, que así no se vuelve un cuello de botella.
